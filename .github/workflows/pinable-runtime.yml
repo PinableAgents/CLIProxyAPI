@@ -42,7 +42,48 @@ jobs:
           python scripts/pinable/test_sync_upstream.py -v
           bash -n scripts/pinable/sync-upstream.sh
       - name: Full application suite (normal CGO profile)
-        run: go test ./...
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/pinable-go-tests.jsonl"
+          status=0
+          go test -json ./... > "$log" 2>&1 || status=$?
+          if (( status != 0 )); then
+            python - "$log" <<'PYTHON'
+          import collections, json, sys
+
+          outputs = collections.defaultdict(lambda: collections.deque(maxlen=12))
+          failures = set()
+          packages = set()
+          with open(sys.argv[1], encoding='utf-8', errors='replace') as log:
+              for line in log:
+                  try:
+                      event = json.loads(line)
+                  except ValueError:
+                      outputs[('', '')].append(line.rstrip())
+                      continue
+                  package, test = event.get('Package', event.get('ImportPath', '')), event.get('Test', '')
+                  key = (package, test)
+                  action = event.get('Action', '')
+                  if action in ('output', 'build-output'):
+                      outputs[key].append(event.get('Output', '').rstrip())
+                  if action in ('fail', 'build-fail'):
+                      failures.add(key)
+                      if test:
+                          packages.add(package)
+                  if action in ('pass', 'skip'):
+                      outputs.pop(key, None)
+          for package, test in sorted(failures):
+              label = f'{package} {test}'.strip()
+              print(f'FAILED: {label}')
+              if test or package not in packages:
+                  for item in outputs[(package, test)]:
+                      print(item[:1800])
+          if not failures:
+              for item in outputs[('', '')]:
+                  print(item[:1800])
+          PYTHON
+          fi
+          exit "$status"
       - name: Repeat bootstrap ordering regressions
         run: go test ./internal/runtime/executor -run 'TestCodex(Websockets)?Executor_BootstrapBuffering_(TimeBudgetReleasesStream|OverloadDirectlyAfterTimeoutDeliveredInStream|StatusBearingErrorAfterTimeoutDeliveredInStream)$' -count=20
 

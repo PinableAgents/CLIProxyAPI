@@ -1133,7 +1133,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					lossWriteErr = writeResponsesWebsocketUpstreamLoss(writer, wsTimelineLog, errMsg)
 					return true
 				}
-				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
+				// Once a response frame is visible to the client, do not request a
+				// replay on any socket. Forward the upstream error for this turn.
+				if downstreamCommitted.Load() || coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
@@ -1144,7 +1146,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return false
 				}
 				if !requestRequiresCurrentUpstreamWebsocket {
-					if retriedPinnedFailover || downstreamCommitted.Load() {
+					if retriedPinnedFailover {
 						return false
 					}
 					if h != nil && h.AuthManager != nil && errMsg != nil && errMsg.Error != nil {

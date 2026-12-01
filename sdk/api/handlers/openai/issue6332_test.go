@@ -20,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testutil"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -346,7 +347,10 @@ func TestIssue6332ReasoningReplayTwoTurns(t *testing.T) {
 			first := `{"model":"gemini-3.7-flash","input":[{"role":"user","content":"hello"}],"stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]}`
 			downstream := call(first)
 			<-requests
-			items, ok := cache.GetAntigravityReasoningReplayItems(model, "responses:"+session)
+			items, ok := cache.GetAntigravityReasoningReplayItems(model, testutil.AntigravityResponsesFixtureReplayKey(auth.ID, "token", "project", session))
+			if _, unscoped := cache.GetAntigravityReasoningReplayItems(model, "responses:"+session); unscoped {
+				t.Error("reasoning replay must not be stored under an unscoped session key")
+			}
 
 			if !ok || len(items) == 0 {
 				t.Error("complete upstream output did not commit reasoning replay")

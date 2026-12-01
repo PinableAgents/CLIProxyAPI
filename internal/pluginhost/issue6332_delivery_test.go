@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testutil"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -185,7 +186,7 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 			} else {
 				readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancelRead()
-				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, "responses:"+t.Name())
+				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, testutil.AntigravityResponsesFixtureReplayKey(auth.ID, "token", "project", t.Name()))
 				if errGet != nil || (len(items) > 0) != (mode == "cancel_complete") {
 					t.Errorf("replay must follow upstream completeness, not delivery: %v, %v", items, errGet)
 				}

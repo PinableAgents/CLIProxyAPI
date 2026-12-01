@@ -7,6 +7,7 @@ package gemini
 
 import (
 	"fmt"
+	antigravitywire "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/wire"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -40,6 +41,9 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
 	reqDoc := ojson.NewDoc(inputRawJSON)
+	if errMedia := antigravitywire.ValidateAntigravityGeminiMedia(reqDoc.Get("@this")); errMedia != nil {
+		return nil, errMedia
+	}
 	if reqDoc.Get("model").Exists() {
 		_ = reqDoc.Delete("model")
 	}
@@ -167,14 +171,14 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	rewriteGeminiFunctionNamesDocAt(reqDoc, "", functionNameMap)
 
 	if strings.Contains(strings.ToLower(modelName), "claude") {
-		SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
+		antigravitywire.SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
 	} else {
 		signature.SanitizeGeminiRequestThoughtSignaturesDoc(reqDoc, "contents")
 	}
 
 	normalizeAntigravityMediaFieldsDocAt(reqDoc, "")
 	common.AttachDefaultSafetySettingsDoc(reqDoc, "safetySettings")
-	normalizeAntigravityRequestDocAt(reqDoc, "")
+	antigravitywire.NormalizeAntigravityRequestDocAt(reqDoc, "")
 
 	modelJSON, _ := json.Marshal(modelName)
 	out := make([]byte, 0, 34+len(modelJSON)+reqDoc.Len())
@@ -529,367 +533,6 @@ func rewriteGeminiFunctionNamesDocAt(doc *ojson.Doc, prefix string, functionName
 	return changed
 }
 
-func SanitizeAntigravityClaudeGeminiRequestSignatures(modelName string, rawJSON []byte) []byte {
-	rawJSON = signature.SanitizeGeminiSystemInstruction(rawJSON, "request.contents")
-	doc := ojson.NewDoc(rawJSON)
-	if SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName, doc) {
-		return doc.Bytes()
-	}
-	return rawJSON
-}
-
-func SanitizeAntigravityClaudeGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) bool {
-	return SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, doc, "request.")
-}
-
-func SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName string, doc *ojson.Doc, prefix string) bool {
-	if doc == nil {
-		return false
-	}
-	contentsPath := prefix + "contents"
-	signature.SanitizeGeminiSystemInstructionDoc(doc, contentsPath)
-	contents := doc.Get(contentsPath)
-	if !contents.IsArray() {
-		return false
-	}
-
-	contentsArray := contents.Array()
-	changed := false
-	rewrittenContents := make([][]byte, 0, len(contentsArray))
-
-	for contentIndex, content := range contentsArray {
-		parts := content.Get("parts")
-		if !parts.IsArray() {
-			rewrittenContents = append(rewrittenContents, []byte(content.Raw))
-			continue
-		}
-
-		isModelTurn := content.Get("role").String() == "model"
-		partsArray := parts.Array()
-		contentChanged := false
-		rewrittenParts := make([][]byte, 0, len(partsArray))
-
-		for partIndex, partResult := range partsArray {
-			var part map[string]any
-			decoder := json.NewDecoder(strings.NewReader(partResult.Raw))
-			decoder.UseNumber()
-			if err := decoder.Decode(&part); err != nil {
-				rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
-				continue
-			}
-
-			rawSignature, hasStringSignature := antigravityClaudeGeminiPartThoughtSignature(part)
-			rawSigScan := scanAntigravityClaudeGeminiPartThoughtSignatureKeysInRaw(partResult.Raw)
-			hasSignatureKey := hasStringSignature || antigravityClaudeGeminiPartHasThoughtSignatureKey(part) || rawSigScan.hasAny()
-
-			if hasFunctionResponsePart(part) {
-				if hasSignatureKey {
-					changed = true
-					contentChanged = true
-					deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
-					logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_signature", "functionResponse parts cannot replay Claude thinking signatures", contentIndex, partIndex, rawSignature)
-					partBytes, _ := json.Marshal(part)
-					rewrittenParts = append(rewrittenParts, partBytes)
-				} else {
-					rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
-				}
-				continue
-			}
-
-			if !isModelTurn {
-				if hasSignatureKey {
-					changed = true
-					contentChanged = true
-					deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
-					logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_signature", "non-model parts cannot replay Claude thinking signatures", contentIndex, partIndex, rawSignature)
-					partBytes, _ := json.Marshal(part)
-					rewrittenParts = append(rewrittenParts, partBytes)
-				} else {
-					rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
-				}
-				continue
-			}
-
-			if part["thought"] == true {
-				normalized, compatible := signature.CompatibleAntigravityClaudeThinkingSignature(rawSignature)
-				if !compatible {
-					changed = true
-					contentChanged = true
-					logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_thinking_block", "missing_or_incompatible_signature", contentIndex, partIndex, rawSignature)
-					continue
-				}
-				text, _ := part["text"].(string)
-				if strings.TrimSpace(text) == "" {
-					changed = true
-					contentChanged = true
-					logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_thinking_block", "empty_thinking_text", contentIndex, partIndex, rawSignature)
-					continue
-				}
-				canonicalVal, hasCanonicalString := stringAtPath(part, "thoughtSignature")
-				hadNonCanonical := rawSigScan.hasNonCanonical ||
-					rawSigScan.canonicalCount != 1 ||
-					!hasCanonicalString ||
-					canonicalVal != normalized
-				if normalized != rawSignature || hadNonCanonical {
-					changed = true
-					contentChanged = true
-					logAntigravityClaudeGeminiSignatureSanitize(modelName, "normalize_signature", "compatible_claude_signature", contentIndex, partIndex, rawSignature)
-					deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
-					part["thoughtSignature"] = normalized
-					partBytes, _ := json.Marshal(part)
-					rewrittenParts = append(rewrittenParts, partBytes)
-				} else {
-					rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
-				}
-				continue
-			}
-
-			if hasSignatureKey {
-				changed = true
-				contentChanged = true
-				deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
-				logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_signature", "non-thinking parts should not carry Claude thinking signatures", contentIndex, partIndex, rawSignature)
-				partBytes, _ := json.Marshal(part)
-				rewrittenParts = append(rewrittenParts, partBytes)
-			} else {
-				rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
-			}
-		}
-
-		if len(rewrittenParts) == 0 {
-			changed = true
-			continue
-		}
-		if contentChanged || len(rewrittenParts) != len(partsArray) {
-			contentBytes := []byte(content.Raw)
-			contentBytes, _ = ojson.SetRawBytes(contentBytes, "parts", translatorcommon.JoinRawArray(rewrittenParts))
-			rewrittenContents = append(rewrittenContents, contentBytes)
-		} else {
-			rewrittenContents = append(rewrittenContents, []byte(content.Raw))
-		}
-	}
-
-	if !changed {
-		return false
-	}
-	return doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(rewrittenContents)) == nil
-}
-
-var antigravityClaudeGeminiThoughtSignaturePaths = [][]string{
-	{"thoughtSignature"},
-	{"thought_signature"},
-	{"functionCall", "thoughtSignature"},
-	{"functionCall", "thought_signature"},
-	{"function_call", "thoughtSignature"},
-	{"function_call", "thought_signature"},
-	{"functionResponse", "thoughtSignature"},
-	{"functionResponse", "thought_signature"},
-	{"function_response", "thoughtSignature"},
-	{"function_response", "thought_signature"},
-	{"extra_content", "google", "thought_signature"},
-}
-
-type antigravityClaudeGeminiRawSignatureScan struct {
-	canonicalCount  int
-	hasNonCanonical bool
-}
-
-func (s antigravityClaudeGeminiRawSignatureScan) hasAny() bool {
-	return s.canonicalCount > 0 || s.hasNonCanonical
-}
-
-type antigravityRawJSONFrame struct {
-	isObject  bool
-	expectKey bool
-	key       string
-}
-
-func matchAntigravityClaudeGeminiSignatureStack(stack []antigravityRawJSONFrame) (bool, bool) {
-	for _, frame := range stack {
-		if !frame.isObject {
-			return false, false
-		}
-	}
-	for pathIdx, path := range antigravityClaudeGeminiThoughtSignaturePaths {
-		if len(path) != len(stack) {
-			continue
-		}
-		matched := true
-		for i, key := range path {
-			if stack[i].key != key {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return pathIdx == 0, pathIdx > 0
-		}
-	}
-	return false, false
-}
-
-func scanAntigravityClaudeGeminiPartThoughtSignatureKeysInRaw(raw string) antigravityClaudeGeminiRawSignatureScan {
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.UseNumber()
-	var stack []antigravityRawJSONFrame
-	var scan antigravityClaudeGeminiRawSignatureScan
-
-	for {
-		t, errTok := dec.Token()
-		if errTok != nil {
-			break
-		}
-
-		switch v := t.(type) {
-		case json.Delim:
-			switch v {
-			case '{':
-				stack = append(stack, antigravityRawJSONFrame{isObject: true, expectKey: true})
-			case '[':
-				stack = append(stack, antigravityRawJSONFrame{isObject: false})
-			case '}', ']':
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-				if len(stack) > 0 && stack[len(stack)-1].isObject {
-					stack[len(stack)-1].expectKey = true
-					stack[len(stack)-1].key = ""
-				}
-			}
-		case string:
-			if len(stack) > 0 && stack[len(stack)-1].isObject {
-				if stack[len(stack)-1].expectKey {
-					stack[len(stack)-1].key = v
-					stack[len(stack)-1].expectKey = false
-					if isCanonical, isNonCanonical := matchAntigravityClaudeGeminiSignatureStack(stack); isCanonical {
-						scan.canonicalCount++
-					} else if isNonCanonical {
-						scan.hasNonCanonical = true
-					}
-				} else {
-					stack[len(stack)-1].expectKey = true
-					stack[len(stack)-1].key = ""
-				}
-			}
-		default:
-			if len(stack) > 0 && stack[len(stack)-1].isObject {
-				stack[len(stack)-1].expectKey = true
-				stack[len(stack)-1].key = ""
-			}
-		}
-	}
-	return scan
-}
-
-func antigravityClaudeGeminiPartHasThoughtSignatureKey(part map[string]any) bool {
-	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
-		if hasKeyAtPath(part, path...) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasKeyAtPath(value map[string]any, path ...string) bool {
-	var current any = value
-	for _, key := range path {
-		m, ok := current.(map[string]any)
-		if !ok {
-			return false
-		}
-		if _, exists := m[key]; !exists {
-			return false
-		}
-		current = m[key]
-	}
-	return true
-}
-
-func antigravityClaudeGeminiPartThoughtSignature(part map[string]any) (string, bool) {
-	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
-		if value, ok := stringAtPath(part, path...); ok {
-			return value, true
-		}
-	}
-	return "", false
-}
-
-func deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part map[string]any) {
-	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
-		deleteAtPath(part, path...)
-	}
-	pruneEmptyExtraContentGoogle(part)
-}
-
-func pruneEmptyExtraContentGoogle(part map[string]any) {
-	extraContent, ok := part["extra_content"].(map[string]any)
-	if !ok {
-		return
-	}
-	if google, okGoogle := extraContent["google"].(map[string]any); okGoogle && len(google) == 0 {
-		delete(extraContent, "google")
-	}
-	if len(extraContent) == 0 {
-		delete(part, "extra_content")
-	}
-}
-
-func hasFunctionResponsePart(part map[string]any) bool {
-	if _, ok := part["functionResponse"]; ok {
-		return true
-	}
-	_, ok := part["function_response"]
-	return ok
-}
-
-func stringAtPath(value map[string]any, path ...string) (string, bool) {
-	var current any = value
-	for _, key := range path {
-		m, ok := current.(map[string]any)
-		if !ok {
-			return "", false
-		}
-		current, ok = m[key]
-		if !ok {
-			return "", false
-		}
-	}
-	s, ok := current.(string)
-	return s, ok
-}
-
-func deleteAtPath(value map[string]any, path ...string) {
-	if len(path) == 0 {
-		return
-	}
-	current := value
-	for _, key := range path[:len(path)-1] {
-		next, ok := current[key].(map[string]any)
-		if !ok {
-			return
-		}
-		current = next
-	}
-	delete(current, path[len(path)-1])
-}
-
-func logAntigravityClaudeGeminiSignatureSanitize(modelName, action, reason string, contentIndex, partIndex int, rawSignature string) {
-	fields := log.Fields{
-		"component":         "signature_sanitizer",
-		"translator":        "antigravity_gemini",
-		"target_provider":   string(signature.SignatureProviderClaude),
-		"action":            action,
-		"reason":            reason,
-		"model":             modelName,
-		"content_index":     contentIndex,
-		"part_index":        partIndex,
-		"has_signature":     strings.TrimSpace(rawSignature) != "",
-		"signature_length":  len(strings.TrimSpace(rawSignature)),
-		"detected_provider": string(signature.DetectSignatureProviderForBlock(rawSignature, signature.SignatureBlockKindClaudeThinking)),
-	}
-	log.WithFields(fields).Debug("antigravity gemini translator: sanitized Claude target thoughtSignature before upstream")
-}
-
 // FunctionCallGroup represents a group of function calls and their responses
 type FunctionCallGroup struct {
 	ResponsesNeeded int
@@ -1019,18 +662,11 @@ func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
 	if data == "" {
 		return nil, false
 	}
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
+	mimeType := antigravitywire.AntigravityMediaMIMEType(inline)
+	if antigravitywire.ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return nil, false
 	}
-	if mimeType == "" {
-		// Cloud Code Assist ignores inlineData without mimeType.
-		mimeType = "image/png"
-	}
-	outDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = outDoc.Set("inlineData.mimeType", mimeType)
-	_ = outDoc.Set("inlineData.data", data)
-	return outDoc.Bytes(), true
+	return antigravitywire.AntigravityInlineDataPart(mimeType, data), true
 }
 
 func functionResponseFieldKey(part ojson.Result) string {

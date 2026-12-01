@@ -3,6 +3,8 @@ name: Pinable desktop runtime
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -55,10 +57,10 @@ jobs:
         include:
           - target: windows/amd64
             id: windows-amd64
-            runner: windows-2025
+            runner: windows-2025-vs2026
           - target: windows/arm64
             id: windows-arm64
-            runner: windows-11-arm
+            runner: windows-11-vs2026-arm
           - target: darwin/amd64
             id: darwin-amd64
             runner: macos-15-intel
@@ -118,18 +120,32 @@ jobs:
           ARTIFACT_DIR: ${{ runner.temp }}/pinable-runtime-${{ matrix.id }}
         shell: pwsh
         run: |
-          $env:PINABLE_VS_ARCH = if ($env:TARGET -eq 'windows/arm64') { 'arm64' } else { 'amd64' }
-          $component = if ($env:PINABLE_VS_ARCH -eq 'arm64') { 'ARM64' } else { 'x86.x64' }
+          $env:PINABLE_VS_ARCH = if ($env:TARGET -eq 'windows/arm64') { 'arm64' } else { 'x64' }
+          $hostTools = if ($env:PINABLE_VS_ARCH -eq 'arm64') { 'Hostarm64' } else { 'Hostx64' }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $installation = & $vswhere -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath | Select-Object -First 1
-          if ($LASTEXITCODE -ne 0 -or -not $installation) { throw 'Visual Studio build tools not found' }
-          $env:PINABLE_VSDEV = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
-          if (-not (Test-Path -LiteralPath $env:PINABLE_VSDEV -PathType Leaf)) { throw 'VsDevCmd.bat not found' }
+          $installations = @(& $vswhere -products '*' -prerelease -property installationPath)
+          if ($LASTEXITCODE -ne 0) { throw 'Visual Studio installation discovery failed' }
+          $env:PINABLE_VSDEV = ''
+          foreach ($installation in $installations) {
+            $developerCommand = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
+            $toolsets = Join-Path $installation 'VC/Tools/MSVC'
+            # Toolset component IDs differ between Visual Studio image generations.
+            # Check that the installation actually has a native compiler for this target.
+            $compiler = Get-ChildItem -LiteralPath $toolsets -Directory -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "bin/$hostTools/$env:PINABLE_VS_ARCH/cl.exe") -PathType Leaf } |
+              Select-Object -First 1
+            if ($compiler -and (Test-Path -LiteralPath $developerCommand -PathType Leaf)) {
+              $env:PINABLE_VSDEV = $developerCommand
+              break
+            }
+          }
+          if (-not $env:PINABLE_VSDEV) { throw "Native Visual Studio compiler missing for $env:TARGET" }
           $command = Join-Path $env:RUNNER_TEMP 'pinable-native-smoke.cmd'
           @'
           @echo off
           call "%PINABLE_VSDEV%" -no_logo -arch=%PINABLE_VS_ARCH% -host_arch=%PINABLE_VS_ARCH%
           if errorlevel 1 exit /b 1
+          where cl.exe || exit /b 1
           python scripts/pinable/smoke_runtime.py --artifact-dir "%ARTIFACT_DIR%"
           exit /b %errorlevel%
           '@ | Set-Content -LiteralPath $command -Encoding ascii

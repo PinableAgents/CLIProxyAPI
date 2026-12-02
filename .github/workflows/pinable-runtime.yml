@@ -41,12 +41,30 @@ jobs:
           python -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
           python scripts/pinable/test_sync_upstream.py -v
           bash -n scripts/pinable/sync-upstream.sh
-      - name: Full application suite (normal CGO profile)
+      - name: Cache Go dependencies for the isolated suite
+        run: go mod download
+      - name: Full application suite (normal CGO profile; no external network)
         shell: bash
         run: |
           log="$RUNNER_TEMP/pinable-go-tests.jsonl"
+          test_home=$(mktemp -d)
+          trap 'rm -rf -- "$test_home"' EXIT
           status=0
-          go test -json ./... > "$log" 2>&1 || status=$?
+          # DNS and provider traffic must not leave this job. The dummy link
+          # gives the LAN discovery and Pion tests a non-loopback local address
+          # without attaching the namespace to the runner's network.
+          sudo unshare --net -- bash -euc '
+            ip link set dev lo up
+            ip link add dev pinableqa0 type dummy
+            ip addr add 192.0.2.2/24 dev pinableqa0
+            ip link set dev pinableqa0 up
+            test "$(ip -o link show | wc -l)" -eq 2
+            test -z "$(ip -4 route show default)"
+            test -z "$(ip -6 route show default)"
+            exec setpriv --reuid="$1" --regid="$2" --init-groups --no-new-privs \
+              env -i PATH="$3" HOME="$4" GOCACHE="$5" GOMODCACHE="$6" \
+              GOTOOLCHAIN=local GOPROXY=off LANG=C.UTF-8 "$7" test -json ./...
+          ' _ "$(id -u)" "$(id -g)" "$PATH" "$test_home" "$(go env GOCACHE)" "$(go env GOMODCACHE)" "$(command -v go)" > "$log" 2>&1 || status=$?
           if (( status != 0 )); then
             python - "$log" <<'PYTHON'
           import collections, json, sys

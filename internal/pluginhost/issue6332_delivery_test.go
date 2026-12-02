@@ -41,6 +41,8 @@ func (h *issue6332NestedLifecycle) CompleteRequest(_ context.Context, c pluginap
 func TestIssue6332PluginNestedDelivery(t *testing.T) {
 	for _, mode := range []string{"complete", "cancel_partial", "cancel_complete"} {
 		t.Run(mode, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 			cancelStream := mode != "complete"
 			const model = "gemini-3.7-flash"
 			signature := strings.Repeat("s", 128)
@@ -186,7 +188,8 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 			} else {
 				readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancelRead()
-				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, testutil.AntigravityResponsesFixtureReplayKey(auth.ID, "token", "project", t.Name()))
+				replayKey := testutil.AntigravityResponsesFixtureReplayKey(auth.ID, "token", "project", t.Name())
+				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, replayKey)
 				if errGet != nil || (len(items) > 0) != (mode == "cancel_complete") {
 					t.Errorf("replay must follow upstream completeness, not delivery: %v, %v", items, errGet)
 				}

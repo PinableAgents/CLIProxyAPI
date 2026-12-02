@@ -65,12 +65,9 @@ Actions workflow: **Pinable desktop runtime** (`.github/workflows/pinable-runtim
 
 - Every main push builds current source, including merged upstream syncs, and
   automatically publishes a dedicated `pinable-runtime-<version>` stable Release
-  after the full quality suite and all six native platform checks pass.
+  after the release-tooling checks and all six native platform checks pass.
+  The separate application-regressions job reports failures but does not gate publication.
 - Packaging-related PRs produce native-tested candidate downloads without publishing.
-- Run workflow builds the selected branch; `version` is optional.
-- For manual runs, `publish_release=false` (default) produces Actions artifacts only;
-  `publish_release=true` on main uses the same publication gates. This manual input
-  does not disable automatic main-push publication.
 - The default version is the source commit timestamp plus its short SHA, so each
   source revision has its own release without a manual version bump.
 
@@ -168,9 +165,17 @@ hashes. This pipeline does not bypass that mismatch.
 
 ## Quality and native execution gates
 
-The normal CGO-profile full Go suite and existing eight sync-script regressions
-run on Linux. Distribution and publication-policy tests use isolated fixtures and
-mocks; they do not count as actual runtime or GitHub-release execution.
+The Linux application-regressions job runs the full Go suite (normal CGO, no
+external network) and the repeated bootstrap tests independently. A failure in
+that job still shows in Actions, and can make the overall run red even if the
+release job succeeds. Check **Publish verified stable runtime** for the
+publication result.
+
+Distribution, publication-policy, and upstream-sync tooling tests remain
+required. The `quality: passed` entry in the release's `validation.json` applies
+to these tooling checks (`quality_scope: release_tooling`), not the advisory Go suite.
+The tooling tests use isolated fixtures and mocks; they are not actual runtime
+or GitHub-release execution.
 
 Each of six native architectures runs portable host regressions, builds the
 server, verifies its archive and exercises the exact packaged executable:
@@ -183,7 +188,7 @@ server, verifies its archive and exercises the exact packaged executable:
 - authenticated loopback shutdown and monitored parent exit;
 - macOS signature validity after extraction.
 
-The complete download is only emitted after quality and all six native jobs pass.
+The complete download is only emitted after the release-tooling and all six native jobs pass.
 No live provider accounts/API keys are used; local tests are not live API validation.
 Existing repository CI remains enabled on the actual PR merge result.
 

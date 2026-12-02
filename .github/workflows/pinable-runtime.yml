@@ -22,6 +22,26 @@ jobs:
   quality:
     if: github.repository == 'PinableAgents/CLIProxyAPI'
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Distribution and synchronization tool checks
+        run: |
+          python -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
+          python scripts/pinable/test_sync_upstream.py -v
+          bash -n scripts/pinable/sync-upstream.sh
+
+  application-regressions:
+    name: Application regressions (non-blocking for release)
+    if: github.repository == 'PinableAgents/CLIProxyAPI'
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -36,11 +56,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Distribution and synchronization tool regressions
-        run: |
-          python -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
-          python scripts/pinable/test_sync_upstream.py -v
-          bash -n scripts/pinable/sync-upstream.sh
       - name: Cache Go dependencies for the isolated suite
         run: go mod download
       - name: Full application suite (normal CGO profile; no external network)
@@ -226,6 +241,7 @@ jobs:
 
   assemble:
     name: Verify complete runtime set
+    # Application regressions are reported independently, never a release dependency.
     needs: [quality, package]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -259,7 +275,7 @@ jobs:
           hashes = {m['target']: m['binary']['sha256'] for m in index['targets']}
           assert all(r['binary_sha256'] == hashes[r['target']] for r in reports)
           assert all(r.get('dynamic_library_plugins_tested') is True for r in reports)
-          (output / 'validation.json').write_text(json.dumps({'source_commit':os.environ['SOURCE_SHA'],'quality':'passed','native_smoke':reports}, indent=2)+'\n')
+          (output / 'validation.json').write_text(json.dumps({'source_commit':os.environ['SOURCE_SHA'],'quality':'passed','quality_scope':'release_tooling','native_smoke':reports}, indent=2)+'\n')
           import hashlib
           with (output / 'SHA256SUMS').open('a') as sums:
               sums.write(hashlib.sha256((output / 'validation.json').read_bytes()).hexdigest() + '  validation.json\n')

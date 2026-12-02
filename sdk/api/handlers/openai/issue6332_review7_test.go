@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testutil"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -33,6 +34,8 @@ func issue6332ToolFrame() string {
 
 func issue6332ReviewBase(t *testing.T, url string) (*handlers.BaseAPIHandler, *cliproxyauth.Manager) {
 	t.Helper()
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 	manager := cliproxyauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(runtimeexecutor.NewAntigravityExecutor(&config.Config{}))
 	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Status: cliproxyauth.StatusActive, Metadata: map[string]any{"access_token": "token", "expired": time.Now().Add(time.Hour).Format(time.RFC3339), "project_id": "project"}, Attributes: map[string]string{"base_url": url}}
@@ -274,7 +277,7 @@ func TestIssue6332Review7PartialEOFDoesNotCommitReplay(t *testing.T) {
 	if strings.Contains(writer.Body.String(), "response.completed") {
 		t.Fatalf("truncated upstream stream must not emit synthetic completion: %s", writer.Body.String())
 	}
-	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
+	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, testutil.AntigravityResponsesFixtureReplayKey(t.Name(), "token", "project", t.Name()))
 	if ok || len(items) != 0 {
 		t.Fatal("truncated upstream stream without finishReason committed replay items")
 	}
@@ -297,7 +300,8 @@ func TestIssue6332Review7CleanEOFNoFinishReasonCommitsReplay(t *testing.T) {
 	if !strings.Contains(writer.Body.String(), "response.completed") {
 		t.Fatalf("expected synthetic EOF completion: %s", writer.Body.String())
 	}
-	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
+	replayKey := testutil.AntigravityResponsesFixtureReplayKey(t.Name(), "token", "project", t.Name())
+	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, replayKey)
 	if !ok || len(items) == 0 {
 		t.Fatalf("clean-EOF tool stream without finishReason did not commit replay items (ok=%v)", ok)
 	}

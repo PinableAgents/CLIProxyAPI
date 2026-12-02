@@ -146,8 +146,24 @@ func TestServerWebsocketTunnel_EndToEndAndTenantIsolation(t *testing.T) {
 		t.Fatalf("Dial server without type = (%v, %v, %s), want 400 invalid or missing type", badResp, errBadDial, string(badBody))
 	}
 
-	srvA1 := dialServerTunnelWithType(t, httpSrv.URL, "tenant-a", wstunnel.RoleServer, "srv-a1", "Server A1", "cpa-desktop")
-	_ = dialServerTunnelWithType(t, httpSrv.URL, "tenant-b", wstunnel.RoleServer, "srv-b1", "Server B1", "cpa-cloud")
+	// A WebSocket handshake can finish before the hub registers the server.
+	// Wait for registration in both tenants before checking the new client's snapshot.
+	register := func(tenant, id, name, serverType string) *websocket.Conn {
+		t.Helper()
+		observer := dialServerTunnel(t, httpSrv.URL, tenant, wstunnel.RoleClient, "observer-"+id, "Registration observer")
+		defer observer.Close()
+		if snapshot := readServerTunnelJSON(t, observer); snapshot.Get("type").String() != wstunnel.ControlTypeServerList {
+			t.Fatalf("unexpected observer snapshot: %s", snapshot.Raw)
+		}
+		server := dialServerTunnelWithType(t, httpSrv.URL, tenant, wstunnel.RoleServer, id, name, serverType)
+		if online := readServerTunnelJSON(t, observer); online.Get("type").String() != wstunnel.ControlTypeServerOnline ||
+			online.Get("server.uuid").String() != id {
+			t.Fatalf("unexpected registration event for %s: %s", id, online.Raw)
+		}
+		return server
+	}
+	srvA1 := register("tenant-a", "srv-a1", "Server A1", "cpa-desktop")
+	_ = register("tenant-b", "srv-b1", "Server B1", "cpa-cloud")
 
 	cliA := dialServerTunnel(t, httpSrv.URL, "tenant-a", wstunnel.RoleClient, "cli-a1", "Client A1")
 	initList := readServerTunnelJSON(t, cliA)

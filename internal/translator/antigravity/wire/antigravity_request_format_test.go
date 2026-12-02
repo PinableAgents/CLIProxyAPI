@@ -1,4 +1,4 @@
-package gemini
+package wire
 
 import (
 	"fmt"

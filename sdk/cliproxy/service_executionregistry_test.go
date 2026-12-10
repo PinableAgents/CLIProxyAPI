@@ -1450,10 +1450,6 @@ func TestServiceHeartbeatFailoverDoesNotDrainBlockingScope(t *testing.T) {
 	}); errBind != nil {
 		t.Fatal(errBind)
 	}
-	t.Cleanup(func() {
-		close(release)
-		scope.End("test cleanup")
-	})
 
 	close(loseFirst)
 	// Synchronize on the replacement subscription, not an assumed reconnect

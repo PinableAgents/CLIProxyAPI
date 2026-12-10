@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1143,8 +1144,9 @@ func TestResponsesWebsocketMidStreamOverloadSuppressesRetryAfterWithHealthyAlter
 type issue8789PinnedRaceExecutor struct {
 	websocketUpstreamDisconnectExecutor
 	turn         atomic.Int32
-	turn2Created chan struct{}
+	turn2Started chan struct{}
 	streamErrCh  <-chan error
+	emitCreated  bool
 }
 
 func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -1162,11 +1164,13 @@ func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreau
 	}
 	go func() {
 		defer close(chunks)
-		chunks <- coreexecutor.StreamChunk{
-			Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-pin-2","status":"in_progress","output":[]}}`),
+		if e.emitCreated {
+			chunks <- coreexecutor.StreamChunk{
+				Payload: []byte(`{"type":"response.created","response":{"id":"resp-8789-pin-2","status":"in_progress","output":[]}}`),
+			}
 		}
-		if e.turn2Created != nil {
-			close(e.turn2Created)
+		if e.turn2Started != nil {
+			close(e.turn2Started)
 		}
 		if errStream := <-e.streamErrCh; errStream != nil {
 			chunks <- coreexecutor.StreamChunk{Err: errStream}
@@ -1175,19 +1179,18 @@ func (e *issue8789PinnedRaceExecutor) ExecuteStream(_ context.Context, _ *coreau
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
 }
 
-func TestResponsesWebsocketPinnedContinuationMidStreamOverloadReplays1012InsteadOfDisconnect502(t *testing.T) {
+func TestResponsesWebsocketPinnedContinuationAfterOutputDoesNotReplayOnOverload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	streamErrCh := make(chan error, 1)
 	subscribedCh := make(chan string, 1)
-	turn2Created := make(chan struct{})
 	exec := &issue8789PinnedRaceExecutor{
 		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
 			provider:   "codex",
 			subscribed: subscribedCh,
 		},
-		turn2Created: turn2Created,
-		streamErrCh:  streamErrCh,
+		emitCreated: true,
+		streamErrCh: streamErrCh,
 	}
 
 	cfg := &config.Config{
@@ -1293,16 +1296,22 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadReplays1012Instead
 	exec.TriggerDisconnect(sessionID, overloadErr)
 	streamErrCh <- overloadErr
 
-	// Healthy alternative auth-8789-pin-b is available, so the handler must close with
-	// 1012 (replay on a fresh socket) instead of hijacking with 502 + Retry-After + 1013.
+	// A healthy alternative exists, but replay is unsafe after forwarding
+	// response.created. Preserve the pinned fork's post-output behavior.
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, unexpectedFrame, errClose := conn.ReadMessage()
-	if errClose == nil {
-		t.Fatalf("expected 1012 replay close instead of error payload frame: %s", unexpectedFrame)
+	_, errorFrame, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read overload frame: %v", errRead)
 	}
+	if event := ojson.GetBytesNoCopy(errorFrame, "type").String(); event != wsEventTypeError ||
+		int(ojson.GetBytesNoCopy(errorFrame, "status").Int()) != http.StatusBadGateway ||
+		ojson.GetBytesNoCopy(errorFrame, "error.code").String() != "server_is_overloaded" {
+		t.Fatalf("expected terminal 502 overload, got %s", errorFrame)
+	}
+	_, unexpectedFrame, errClose := conn.ReadMessage()
 	var closeErr *websocket.CloseError
-	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
-		t.Fatalf("expected CloseServiceRestart (1012) for pinned continuation failover, got err=%v", errClose)
+	if !errors.As(errClose, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("expected CloseTryAgainLater (1013), got frame=%s err=%v", unexpectedFrame, errClose)
 	}
 }
 
@@ -1420,18 +1429,18 @@ func TestResponsesWebsocketAllCoolingOverloadAuthUnavailableExposesOverloadAnd10
 	}
 }
 
-func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceReplays1012(t *testing.T) {
+func TestResponsesWebsocketPinnedContinuationBeforeOutputOverloadStreamFirstRaceReplays1012(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	streamErrCh := make(chan error, 1)
 	subscribedCh := make(chan string, 1)
-	turn2Created := make(chan struct{})
+	turn2Started := make(chan struct{})
 	exec := &issue8789PinnedRaceExecutor{
 		websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
 			provider:   "codex",
 			subscribed: subscribedCh,
 		},
-		turn2Created: turn2Created,
+		turn2Started: turn2Started,
 		streamErrCh:  streamErrCh,
 	}
 
@@ -1470,6 +1479,9 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 
 	replayPaused := make(chan struct{})
 	releaseReplay := make(chan struct{})
+	var releaseOnce sync.Once
+	unpauseReplay := func() { releaseOnce.Do(func() { close(releaseReplay) }) }
+	defer unpauseReplay()
 	disconnectDone := make(chan struct{})
 
 	beforeReplayHook := func() {
@@ -1534,18 +1546,15 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 		}
 	}
 
-	// Turn 2 continues on the pinned credential and emits response.created before 502 overload.
+	// Turn 2 continues on the pinned credential but has not sent a response frame.
 	req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-8789-pin-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn 2"}]}`, modelName)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
 		t.Fatalf("write turn 2: %v", errWrite)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, createdFrame, errCreated := conn.ReadMessage()
-	if errCreated != nil {
-		t.Fatalf("turn 2 response.created read error: %v", errCreated)
-	}
-	if got := ojson.GetBytesNoCopy(createdFrame, "type").String(); got != "response.created" {
-		t.Fatalf("turn 2 first frame = %q, want response.created", got)
+	select {
+	case <-turn2Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pinned continuation to start")
 	}
 
 	overloadErr := issue8663StatusError{
@@ -1570,7 +1579,7 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for disconnect subscriber to complete")
 	}
-	close(releaseReplay)
+	unpauseReplay()
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, unexpectedFrame, errClose := conn.ReadMessage()

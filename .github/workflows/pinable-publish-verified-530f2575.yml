@@ -1,0 +1,89 @@
+name: Publish prevalidated Pinable runtime
+on:
+  push:
+    branches: [qa/publish-verified-runtime-530f2575]
+    paths: [.github/workflows/pinable-publish-verified-530f2575.yml]
+permissions:
+  contents: read
+concurrency:
+  group: publish-verified-pinable-runtime-530f2575
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'PinableAgents/CLIProxyAPI' && github.ref == 'refs/heads/qa/publish-verified-runtime-530f2575' && github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: PinableAgents/CLIProxyAPI
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: scripts/pinable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 530f257531be20798e6fece641202dffb044a23a
+          persist-credentials: false
+      - name: Verify immutable build run and artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/$GH_REPO/actions/runs/48557396212 | jq -e '(.conclusion == "success") and (.head_sha == "a8ec6c32579622ff1f415a80311dbaf39e005105") and (.head_branch == "qa/official-runtime-packages-20261210")'
+          gh api repos/$GH_REPO/actions/artifacts/16413410333 | jq -e '(.name == "pinable-runtime-all") and (.expired == false) and (.workflow_run.id == 48557396212) and (.digest == "sha256:ab6e2b14bb8fd70dbb533ecc03a6d4277ee9f7485adf6abf5225d906d90fb670")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinable-runtime-all
+          run-id: 48557396212
+          github-token: ${{ github.token }}
+          path: assets
+      - name: Validate assets, upload draft, verify digests and publish
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          from publish_runtime import api, validate
+          from runtime import require, digest
+          repo="PinableAgents/CLIProxyAPI"
+          commit="530f257531be20798e6fece641202dffb044a23a"
+          directory=Path("assets")
+          index, files=validate(directory, commit)
+          tag="pinable-runtime-"+index["version"]
+          main=f"repos/{repo}/git/ref/heads/main"
+          ref=f"repos/{repo}/git/ref/tags/{tag}"
+          require(api(main)["object"]["sha"]==commit,"main changed; do not publish")
+          refs=api(f"repos/{repo}/git/matching-refs/tags/{tag}")
+          require(not any(r["ref"]=="refs/tags/"+tag for r in refs),"tag already exists; do not overwrite")
+          release_endpoint=f"repos/{repo}/releases"
+          notes=f"""Pinable Desktop portable runtime, source `{commit}`.
+
+          - Windows, macOS and Linux: x64 and ARM64.
+          - All six packages passed native host-contract and dynamic-library plugin smoke tests. Third-party plugin compatibility is not certified.
+          - See `runtime-index.json`, `validation.json` and `SHA256SUMS`. Build evidence: https://github.com/PinableAgents/CLIProxyAPI/actions/runs/48557396212.
+          - Linux requires glibc (maximum required version 2.35). macOS binaries are ad-hoc signed, not notarized; Windows binaries are unsigned.
+
+          This is not a Desktop installer. No Desktop component lock or deployed instance is changed by this release.
+          """
+          print("Preparing draft for "+tag,flush=True)
+          created=api(f"repos/{repo}/git/refs",{"ref":"refs/tags/"+tag,"sha":commit})
+          require(created["object"]["sha"]==commit,"reserved tag source mismatch")
+          r=api(release_endpoint,{"tag_name":tag,"target_commitish":commit,"name":"Pinable runtime "+index["version"],"body":notes,"draft":True,"prerelease":False,"make_latest":"false"})
+          print("Draft created; uploading "+str(len(files))+" verified assets",flush=True)
+          p=f"{release_endpoint}/{r['id']}"
+          subprocess.run(["gh","release","upload",tag,"-R",repo,*[str(directory/n) for n in files]],check=True)
+          assets=api(p+"/assets?per_page=100")
+          require(len(assets)==len(files) and {a["name"] for a in assets}==set(files),"uploaded asset set mismatch")
+          for a in assets:
+              f=directory/a["name"]
+              require(a["state"]=="uploaded" and a["size"]==f.stat().st_size and a["digest"]=="sha256:"+digest(f.read_bytes()),"uploaded hash/size mismatch")
+          print("All remote assets verified",flush=True)
+          require(api(ref)["object"]["sha"]==commit and api(main)["object"]["sha"]==commit,"refs changed; leave draft")
+          api(p,{"draft":False,"prerelease":False,"make_latest":"false"},method="PATCH")
+          published=api(f"{release_endpoint}/tags/{tag}")
+          require(not published["draft"] and not published["prerelease"] and published["tag_name"]==tag and len(published["assets"])==len(files),"stable release publication not confirmed")
+          print("PUBLISHED="+published["html_url"],flush=True)
+          for a in published["assets"]:
+              if "_linux_amd64.tar.gz" in a["name"]: print("LINUX_X64="+a["browser_download_url"],flush=True)
+          PY

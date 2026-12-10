@@ -37,18 +37,19 @@ jobs:
           name: pinable-runtime-all
           run-id: 48557396212
           github-token: ${{ github.token }}
-          path: assets
+          path: ${{ runner.temp }}/verified-pinable-release
       - name: Validate assets, upload draft, verify digests and publish
         shell: bash
         run: |
           python3 - <<'PY'
+          import os
           from pathlib import Path
           import subprocess
           from publish_runtime import api, validate
           from runtime import require, digest
           repo="PinableAgents/CLIProxyAPI"
           commit="530f257531be20798e6fece641202dffb044a23a"
-          directory=Path("assets")
+          directory=Path(os.environ["RUNNER_TEMP"])/"verified-pinable-release"
           index, files=validate(directory, commit)
           tag="pinable-runtime-"+index["version"]
           main=f"repos/{repo}/git/ref/heads/main"

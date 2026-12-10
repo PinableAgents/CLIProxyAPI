@@ -2,12 +2,10 @@ package watcher
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"testing"
 	"time"
 
@@ -261,19 +259,12 @@ func TestConfigWatchSharedDirMixedRelativeAndAbsolutePaths(t *testing.T) {
 		t.Fatalf("expected updated label v2@example.com, got %+v", updated.Auth)
 	}
 
-	// Windows can briefly deny removal while the watcher reads the same auth
-	// file for a second fsnotify event. Retry only that OS sharing violation.
-	const windowsSharingViolation = syscall.Errno(32)
-	deadline := time.Now().Add(time.Second)
-	for {
-		errRemove := os.Remove(credPath)
-		if errRemove == nil {
-			break
-		}
-		if runtime.GOOS != "windows" || !errors.Is(errRemove, windowsSharingViolation) || !time.Now().Before(deadline) {
-			t.Fatalf("failed to remove auth file: %v", errRemove)
-		}
-		time.Sleep(5 * time.Millisecond)
+	// A pending write event may still be reading the file, which blocks deletion on Windows.
+	w.authRescanMu.Lock()
+	errRemove := os.Remove(credPath)
+	w.authRescanMu.Unlock()
+	if errRemove != nil {
+		t.Fatalf("failed to remove auth file: %v", errRemove)
 	}
 	waitForAuthUpdate(t, queue, AuthUpdateActionDelete, "mixed-cred.json", 3*time.Second)
 

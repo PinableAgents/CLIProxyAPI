@@ -7,12 +7,12 @@ package gemini
 
 import (
 	"fmt"
-	antigravitywire "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/wire"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	antigravitywire "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/wire"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -170,7 +170,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	rewriteGeminiFunctionNamesDocAt(reqDoc, "", functionNameMap)
 
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		antigravitywire.SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
 	} else {
 		signature.SanitizeGeminiRequestThoughtSignaturesDoc(reqDoc, "contents")
@@ -651,11 +651,14 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 }
 
 func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
+	if !part.IsObject() {
+		return nil, false
+	}
 	inline := part.Get("inlineData")
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		inline = part.Get("inline_data")
 	}
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		return nil, false
 	}
 	data := inline.Get("data").String()
@@ -670,10 +673,13 @@ func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
 }
 
 func functionResponseFieldKey(part ojson.Result) string {
-	if part.Get("functionResponse").Exists() {
+	if !part.IsObject() {
+		return ""
+	}
+	if part.Get("functionResponse").IsObject() {
 		return "functionResponse"
 	}
-	if part.Get("function_response").Exists() {
+	if part.Get("function_response").IsObject() {
 		return "function_response"
 	}
 	return ""

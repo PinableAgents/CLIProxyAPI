@@ -3,9 +3,7 @@ run-name: CLIProxyAPI v8.1.20 - 24a164fa - six verified packages
 # Dedicated trusted branch run, pinned to the main source commit below.
 on:
   push:
-    branches: [qa/official-runtime-v8.1.20]
-    paths:
-      - '.github/workflows/pinable-runtime-v8120-pack-only.yml'
+    branches: [qa/official-runtime-packages-20261211]
 
 permissions:
   contents: read

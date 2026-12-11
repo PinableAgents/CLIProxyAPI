@@ -1,6 +1,7 @@
 name: Pinable desktop runtime
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -40,7 +41,7 @@ jobs:
 
   application-regressions:
     name: Application regressions (non-blocking for release)
-    if: github.repository == 'PinableAgents/CLIProxyAPI'
+    if: github.repository == 'PinableAgents/CLIProxyAPI' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -121,11 +122,11 @@ jobs:
         run: go test ./internal/runtime/executor -run 'TestCodex(Websockets)?Executor_BootstrapBuffering_(TimeBudgetReleasesStream|OverloadDirectlyAfterTimeoutDeliveredInStream|StatusBearingErrorAfterTimeoutDeliveredInStream)$' -count=20
 
   package:
-    if: github.repository == 'PinableAgents/CLIProxyAPI'
+    if: github.repository == 'PinableAgents/CLIProxyAPI' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     name: Package ${{ matrix.target }}
-    # Only trusted push-to-main packages may use the persistent repository runners.
+    # Only trusted main packages may use the persistent repository runners.
     # PR validation stays on GitHub-hosted runners.
-    runs-on: ${{ fromJSON(github.repository == 'PinableAgents/CLIProxyAPI' && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.release_runner || matrix.runner) }}
+    runs-on: ${{ fromJSON(github.repository == 'PinableAgents/CLIProxyAPI' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && matrix.target != 'windows/amd64')) && matrix.release_runner || matrix.runner) }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -156,6 +157,7 @@ jobs:
       # Unix uses the CGO loader; Windows already has a native DLL loader.
       CGO_ENABLED: ${{ startsWith(matrix.target, 'windows/') && '0' || '1' }}
       TARGET: ${{ matrix.target }}
+      PACKAGE_PYTHON: python
     steps:
       - uses: actions/checkout@v6
         with:
@@ -163,8 +165,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v6
+        if: runner.environment != 'self-hosted' || runner.os != 'macOS'
         with:
           python-version: '3.12'
+      - name: Use macOS runner system Python
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          /usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 9); print(sys.version)'
+          echo 'PACKAGE_PYTHON=/usr/bin/python3' >> "$GITHUB_ENV"
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -172,14 +181,14 @@ jobs:
       - name: Test host integration on the native architecture
         shell: bash
         run: |
-          python -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
+          "$PACKAGE_PYTHON" -m unittest discover -s scripts/pinable -p 'test_*runtime.py' -v
           go test ./internal/discovery -run 'Test(MDNSQueryAddr6|ParseBrowsePacketInfo|WindowsBrowsePacketInfoLoopback|UnixBrowsePacketInfoLoopback)' -count=1
           go test ./cmd/server ./internal/cmd ./internal/api ./internal/api/handlers/management ./sdk/access ./sdk/cliproxy ./internal/watcher -run 'Test.*(Host|Runtime|Ephemeral|Parent|Version|SafeMode)' -count=1
       - name: Build pinned portable runtime (no catalog refresh)
         env:
           ARTIFACT_DIR: ${{ runner.temp }}/pinable-runtime-${{ matrix.id }}
         shell: bash
-        run: python scripts/pinable/runtime.py build --target "$TARGET" --version "$RUNTIME_VERSION" --output "$ARTIFACT_DIR"
+        run: '"$PACKAGE_PYTHON" scripts/pinable/runtime.py build --target "$TARGET" --version "$RUNTIME_VERSION" --output "$ARTIFACT_DIR"'
       - name: Exercise the actual packaged executable (macOS and Linux)
         if: runner.os != 'Windows'
         env:
@@ -192,7 +201,7 @@ jobs:
           if [[ "$TARGET" == darwin/* ]]; then
             args+=(--allow-unavailable-multicast)
           fi
-          python scripts/pinable/smoke_runtime.py --artifact-dir "$ARTIFACT_DIR" "${args[@]}"
+          "$PACKAGE_PYTHON" scripts/pinable/smoke_runtime.py --artifact-dir "$ARTIFACT_DIR" "${args[@]}"
       - name: Exercise the actual packaged executable (Windows)
         if: runner.os == 'Windows'
         env:
